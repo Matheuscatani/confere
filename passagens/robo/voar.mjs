@@ -67,23 +67,49 @@ export function combinar(idaDias, voltaDias, min, max, limite) {
 const menorEstadia = Math.min(...ESTADIAS.map((e) => e.min)), maiorEstadia = Math.max(...ESTADIAS.map((e) => e.max));
 
 /* ---------- 1. Calendário de preços (roda dentro da página do Google Voos) ---------- */
-async function calendario(avancos) {
+/* Vai guardando em window.__cal cada preço que aparece, sem esperar o fim: se a página travar no meio,
+   o que já apareceu na tela é aproveitado. */
+function iniciarCalendario(avancos) {
   const z = (ms) => new Promise((r) => setTimeout(r, ms));
-  const campo = document.querySelector('input[aria-label*="Partida"]');
-  if (!campo) throw new Error(/não é um robô|unusual traffic|captcha/i.test(document.body.innerText) ? "BLOQUEIO" : "página sem campo de data");
-  campo.click(); await z(4500);
-  const ler = () => [...document.querySelectorAll("[role=gridcell]")].map((c) => {
-    const g = c.querySelector("[data-gs]"), m = g && (g.getAttribute("aria-label") || "").match(/([\d.]+) Reais/);
-    return m ? [c.dataset.iso, Number(m[1].replace(/\./g, ""))] : null;
-  }).filter(Boolean);
-  const avancar = [...document.querySelectorAll("button,[role=button]")].find((b) => b.getAttribute("aria-label") === "Avançar");
-  /* cada "Avançar" carrega mais meses; espera os preços aparecerem antes do próximo clique */
-  for (let k = 0; k < avancos && avancar; k++) {
-    const antes = ler().length; avancar.click();
-    for (let t = 0; t < 12 && ler().length <= antes; t++) await z(700);
-    await z(800);
+  const c = (window.__cal = { dias: {}, fim: false, erro: "", rotulos: [] });
+  const colher = () => {
+    for (const cel of document.querySelectorAll("[role=gridcell]")) {
+      const g = cel.querySelector("[data-gs]"), rotulo = (g && g.getAttribute("aria-label")) || "", m = rotulo.match(/([\d.]+) Reais/);
+      if (m && cel.dataset.iso) c.dias[cel.dataset.iso] = Number(m[1].replace(/\./g, ""));
+      else if (rotulo && c.rotulos.length < 3) c.rotulos.push(rotulo.slice(0, 60));
+    }
+    return Object.keys(c.dias).length;
+  };
+  const ate = async (pronto, limite) => { for (const t = Date.now(); Date.now() - t < limite;) { if (pronto()) return true; await z(500); } return !!pronto(); };
+  (async () => {
+    const campo = () => document.querySelector('input[aria-label*="Partida"]');
+    if (!(await ate(campo, 15000))) throw new Error(/não é um robô|unusual traffic|captcha/i.test(document.body.innerText) ? "BLOQUEIO" : `página sem campo de data ("${document.title.slice(0, 60)}")`);
+    campo().click();
+    if (!(await ate(colher, 25000))) throw new Error(`calendário sem preços (${document.querySelectorAll("[role=gridcell]").length} dias na tela${c.rotulos.length ? `, rótulos: ${c.rotulos.join(" / ")}` : ""})`);
+    await z(1000);
+    /* cada "Avançar" carrega mais meses; espera os preços aparecerem antes do próximo clique */
+    for (let k = 0; k < avancos; k++) {
+      const antes = colher(), avancar = [...document.querySelectorAll("button,[role=button]")].find((b) => b.getAttribute("aria-label") === "Avançar");
+      if (!avancar) break;
+      avancar.click();
+      await ate(() => colher() > antes, 9000);
+      await z(800);
+    }
+    colher();
+  })().catch((e) => { c.erro = e.message; }).finally(() => { c.fim = true; });
+}
+
+/* acompanha a leitura de fora da página; no limite de tempo, devolve o que já foi lido */
+async function lerCalendario(aba, limite = 75000) {
+  let c = { dias: {}, erro: "a página não respondeu" };
+  const ate = Date.now() + limite;
+  await aba.js(naPagina(iniciarCalendario, cfg.meses - 1), 15000);
+  while (Date.now() < ate) {
+    await espera(1500);
+    try { c = (await aba.js("return window.__cal", 10000)) || c; } catch (e) { c.erro ||= e.message; }
+    if (c.fim) break;
   }
-  return ler();
+  return { dias: Object.entries(c.dias).sort(([a], [b]) => (a < b ? -1 : 1)), erro: c.erro || (c.fim ? "" : "não terminou a tempo") };
 }
 
 /* ---------- 2. Detalhe de um dia: companhia, horário, paradas e o que o Google acha do preço ---------- */
@@ -107,34 +133,52 @@ async function detalhe() {
   return { nivel, voo: voos[0] || null, cias };
 }
 
-async function lerDestino(aba, d) {
+/* menos de ~4 meses lidos agora deixa o "preço normal" torto: a leitura vale para o painel, mas não entra no histórico */
+const COMPLETA = 30 * (cfg.meses - 2), MINIMO_DIAS = 20;
+const mesDe = (data) => data.slice(0, 7);
+
+/* Lê o calendário de um destino e soma as tentativas (o que uma não carregou, a outra completa).
+   Mês com preços em outra moeda (o servidor do GitHub fica nos EUA e às vezes o Google manda um mês em dólar
+   marcado como real) não entra: tenta de novo. "ref" é a mediana da rota na última coleta. */
+async function lerDestino(aba, d, lido, ref, tentativas, prazo) {
   const url = linkVoo(d.busca, iso(somaDias(new Date(), d.volta ? 14 : 7)), d.volta);
-  /* menos de ~4 meses de preços deixa o "preço normal" torto: tenta de novo e fica com a leitura mais longa.
-     Mês com preços em outra moeda (o servidor do GitHub fica nos EUA e às vezes o Google manda um mês em dólar
-     marcado como real): a leitura não serve, tenta de novo. */
-  const esperado = 30 * (cfg.meses - 2);
-  let dias = [], erro = "", estranhos = [];
-  for (let t = 0; t < 3 && (dias.length < esperado || estranhos.length); t++) {
-    let lidos = [];
-    try { await aba.ir(url); await espera(2500); lidos = await aba.js(naPagina(calendario, cfg.meses - 1), 120000); erro = ""; }
-    catch (e) { erro = e.message; }
-    const ruins = mesesEmOutraMoeda(lidos);
-    if (ruins.length) log(`${d.cidade} (${d.iata}): mês ${ruins.join(", ")} veio com preços de outra moeda; lendo de novo`);
-    if (!dias.length || ruins.length < estranhos.length || (ruins.length === estranhos.length && lidos.length > dias.length)) { dias = lidos; estranhos = ruins; }
-    if (dias.length < esperado || estranhos.length) await espera(/BLOQUEIO/.test(erro) ? 90000 : 6000);
+  let erro = "";
+  for (let t = 0; t < tentativas && lido.size < COMPLETA && Date.now() < prazo; t++) {
+    if (t) await espera(/BLOQUEIO/.test(erro) ? 60000 : 4000);
+    try {
+      /* marca a página atual: se o Google não trocar de página, não lê os preços do destino anterior */
+      await aba.js("window.__velha = true", 10000).catch(() => {});
+      await aba.ir(url);
+      if (await aba.js("return !!window.__velha", 10000)) throw new Error("a página do Google não abriu");
+      const r = await lerCalendario(aba); erro = r.erro;
+      const junto = new Map([...lido, ...r.dias]), ruins = mesesEmOutraMoeda([...junto], ref);
+      if (ruins.length) { erro = `mês ${ruins.join(", ")} em outra moeda`; log(`${d.cidade} (${d.iata}): ${erro}; fora`); }
+      for (const [data, p] of junto) ruins.includes(mesDe(data)) ? lido.delete(data) : lido.set(data, p);
+    } catch (e) { erro = e.message; }
   }
-  /* se nem lendo de novo veio certo, o mês em outra moeda fica de fora */
-  if (estranhos.length) { dias = dias.filter(([data]) => !estranhos.includes(data.slice(0, 7))); log(`${d.cidade} (${d.iata}): mês ${estranhos.join(", ")} descartado (moeda errada)`); }
-  if (dias.length < 20) throw new Error(erro || `só ${dias.length} dias com preço`);
-  return dias;
+  return erro;
 }
 
 /* mês cuja mediana fica abaixo de 30% da mediana da rota: é a mesma passagem em dólar (R$ 503 ≈ US$ 89), não promoção */
-function mesesEmOutraMoeda(dias) {
-  if (dias.length < 40) return [];
-  const med = mediana(dias.map(([, p]) => p));
-  return [...new Set(dias.map(([data]) => data.slice(0, 7)))]
+export function mesesEmOutraMoeda(dias, ref = null) {
+  if (dias.length < 40 && !ref) return [];
+  const med = Math.max(mediana(dias.map(([, p]) => p)) || 0, ref || 0);
+  return [...new Set(dias.map(([data]) => mesDe(data)))]
     .filter((m) => { const ps = dias.filter(([x]) => x.startsWith(m)).map(([, p]) => p); return ps.length >= 7 && mediana(ps) < med * 0.3; });
+}
+
+/* Junta o que foi lido agora com a última coleta: só os meses que não vieram agora são reaproveitados,
+   e por no máximo VALIDADE horas desde que foram lidos de verdade. */
+const VALIDADE = cfg.validadeHoras || 48;
+export function completar(novos, antigo, agora = new Date()) {
+  const frescos = [...new Set(novos.map(([data]) => mesDe(data)))], lido = Object.fromEntries(frescos.map((m) => [m, agora.toISOString()]));
+  const dias = novos.slice(), hoje = iso(agora);
+  for (const [data, p] of (antigo && antigo.dias) || []) {
+    const m = mesDe(data), quando = (antigo.lido && antigo.lido[m]) || antigo.quando;
+    if (frescos.includes(m) || data < hoje || !quando || agora - new Date(quando) > VALIDADE * 3600e3) continue;
+    dias.push([data, p]); lido[m] = quando;
+  }
+  return { dias: dias.sort(([a], [b]) => (a < b ? -1 : 1)), lido, frescos, completa: novos.length >= COMPLETA };
 }
 
 /* ---------- 3. Preço normal e ofertas ---------- */
@@ -148,12 +192,14 @@ function suspeitos(d) {
 
 function analisarUm(d, hist) {
   const hoje = iso(new Date()), limite = iso(somaDias(new Date(), cfg.diasMinimos)), corte = iso(somaDias(new Date(), -30));
-  const precos = d.dias.map(([, p]) => p);
-  const h = (hist[d.chave] = (hist[d.chave] || []).filter((x) => x.d >= corte && x.d !== hoje));
-  h.push({ d: hoje, med: mediana(precos), min: Math.min(...precos) });
+  const precos = d.dias.map(([, p]) => p), agora = d.dias.filter(([data]) => (d.frescos || []).includes(mesDe(data))).map(([, p]) => p);
+  /* só leitura completa e feita agora entra no histórico: preço velho ou de poucos meses entorta o "normal" */
+  const vale = d.completa && agora.length > 0;
+  const h = (hist[d.chave] = (hist[d.chave] || []).filter((x) => x.d >= corte && !(vale && x.d === hoje)));
+  if (vale) h.push({ d: hoje, med: mediana(agora), min: Math.min(...agora) });
   /* preço normal: a mediana dos dias, nas coletas dos últimos 30 dias */
-  d.normal = mediana(h.map((x) => x.med));
-  d.menorHistorico = Math.min(...h.map((x) => x.min));
+  d.normal = h.length ? mediana(h.map((x) => x.med)) : mediana(precos);
+  d.menorHistorico = Math.min(...h.map((x) => x.min), ...precos);
   const validos = d.dias.filter(([data]) => data >= limite);
   const [data, preco] = validos.reduce((m, x) => (x[1] < m[1] ? x : m), validos[0] || [null, Infinity]);
   d.melhor = data ? { data, preco, conferido: !!(d.conferidos && d.conferidos.has(data)) } : null;
@@ -289,26 +335,39 @@ const lerLista = () => cfg.destinos.map(([iata, cidade, uf, regiao, busca, busca
 /* o caminho contrário de cada destino: chave "SSA-V" (no histórico e na última coleta) */
 const comVolta = (lista) => [...lista, ...(cfg.idaVolta === false ? [] : lista.map((d) => ({ ...d, busca: d.buscaVolta, volta: true, chave: d.iata + "-V" })))];
 
+/* Tempo da coleta: a nuvem corta a parte aos 22 min. Passou do prazo, fecha com o que já tem. */
+const PRAZO_LEITURA = 13 * 60000, PRAZO_CONFERENCIA = 19 * 60000;
+
 async function coletar(lista, anterior) {
-  const aba = await novaAba(), destinos = [], falharam = [];
+  const comeco = Date.now(), prazo = PARTE ? comeco + PRAZO_LEITURA : Infinity, fim = PARTE ? comeco + PRAZO_CONFERENCIA : Infinity;
+  let aba = await novaAba();
+  const alvo = lista.filter((d) => !SO || SO.includes(d.iata)), lidoDe = new Map(alvo.map((d) => [d, new Map()])), erros = {};
+  const nome = (d) => (d.volta ? `Volta ${d.cidade} → ${cfg.origem.cidade} (${d.iata})` : `${d.cidade} (${d.iata})`);
+  /* duas passadas: na segunda, numa aba nova, só o que ficou faltando */
+  for (const passada of [1, 2]) {
+    const faltam = alvo.filter((d) => lidoDe.get(d).size < COMPLETA);
+    if (passada === 2 && faltam.length) { log(`Lendo de novo ${faltam.length} de ${alvo.length}, numa aba nova`); await aba.fechar(); aba = await novaAba(); }
+    for (const d of faltam) {
+      if (Date.now() > prazo) { erros[d.chave] ||= "acabou o tempo da parte"; continue; }
+      const antes = anterior[d.chave], ref = antes && antes.dias.length ? mediana(antes.dias.map(([, p]) => p)) : null;
+      erros[d.chave] = await lerDestino(aba, d, lidoDe.get(d), ref, passada === 1 ? 1 : 2, prazo);
+      const n = lidoDe.get(d).size;
+      log(`${nome(d)}: ${n} dias${n < COMPLETA ? ` · incompleto (${(erros[d.chave] || "o calendário parou de carregar").slice(0, 160)})` : ""}`);
+      await espera(1500 + Math.random() * 2000);
+    }
+  }
+  const destinos = [], falharam = [], problemas = [];
   let lidos = 0, lidosVolta = 0;
   for (const d of lista) {
-    if ((SO && !SO.includes(d.iata)) || falharam.length >= 5) {
-      if (anterior[d.chave]) destinos.push({ ...d, dias: anterior[d.chave].dias });
-      if (!SO) falharam.push(d.chave);
-      continue;
-    }
-    const nome = d.volta ? `Volta ${d.cidade} → ${cfg.origem.cidade} (${d.iata})` : `${d.cidade} (${d.iata})`;
-    try {
-      d.dias = await lerDestino(aba, d); destinos.push(d); if (d.volta) lidosVolta++; else lidos++;
-      log(`${nome}: ${d.dias.length} dias, de ${real(Math.min(...d.dias.map((x) => x[1])))}`);
-    } catch (e) {
-      falharam.push(d.chave); log(`${nome}: FALHOU (${e.message.slice(0, 100)})`);
-      /* destino que falhou hoje usa os preços da última coleta */
-      if (anterior[d.chave]) destinos.push({ ...d, dias: anterior[d.chave].dias });
-    }
-    await espera(1500 + Math.random() * 2000);
+    const lido = lidoDe.get(d), veio = !!lido && lido.size >= MINIMO_DIAS;
+    if (veio) d.volta ? lidosVolta++ : lidos++;
+    else if (lido) falharam.push(d.chave);
+    if (lido && lido.size < COMPLETA) problemas.push(`${d.chave} ${lido.size} dias: ${erros[d.chave] || "o calendário parou de carregar"}`);
+    Object.assign(d, completar(veio ? [...lido] : [], anterior[d.chave]));
+    if (d.dias.length) destinos.push(d);
   }
+  /* aviso na página da execução (aberto a qualquer um, sem login), para saber o motivo sem procurar no registro */
+  if (NA_NUVEM && problemas.length) console.log(`::warning title=Leituras incompletas::${problemas.join(" | ").replace(/[\r\n%]+/g, " ").slice(0, 3500)}`);
 
   const hist = lerJson(HIST, {});
 
@@ -316,6 +375,7 @@ async function coletar(lista, anterior) {
      Até 20% acima do calendário conta como "confere" (o calendário estava certo, só um pouco velho);
      mais que isso, o calendário estava errado e os outros dias suspeitos parecidos também saem. */
   const conferir = async (d, data) => {
+    if (Date.now() > fim) return null;
     try {
       await aba.ir(linkVoo(d.busca, data, d.volta)); await espera(2500);
       const det = { data, ...(await aba.js(naPagina(detalhe))) };
@@ -338,7 +398,7 @@ async function coletar(lista, anterior) {
       const det = await conferir(d, data), r = aplicar(d, det, preco); vistos++;
       if (r === "ok") { ok++; if (!d.detalhe) d.detalhe = det; }
       else if (r === "errado") { errados++; log(`${d.cidade} (${d.iata}): calendário dizia R$ ${preco} em ${data}, a página do voo diz R$ ${d.dias.find(([x]) => x === data)[1]}; corrigido`); }
-      else { if (det) { d.dias = d.dias.filter(([x]) => x !== data); log(`${d.cidade} (${d.iata}): nenhum voo na página para ${data}; preço do calendário descartado`); } break; }
+      else { d.dias = d.dias.filter(([x]) => x !== data); log(`${d.cidade} (${d.iata}): ${data} sem confirmação na página do voo; preço do calendário descartado`); break; }
     }
     /* o que não deu para conferir: se algum conferido estava errado, os parecidos também estão (fora); se todos conferiram, ficam */
     const resto = lista.slice(vistos).map(([x]) => x);
@@ -400,7 +460,7 @@ async function finalizar(todos, falharam, lidos, inicio) {
   if (!TESTE) {
     writeFileSync(HIST, JSON.stringify(hist));
     /* na última coleta a volta fica com a chave "SSA-V" */
-    writeFileSync(ULTIMA, JSON.stringify({ quando: new Date().toISOString(), destinos: todos.map(({ chave, dias }) => ({ iata: chave, dias })) }));
+    writeFileSync(ULTIMA, JSON.stringify({ quando: new Date().toISOString(), destinos: todos.map(({ chave, dias, lido }) => ({ iata: chave, dias, lido })) }));
   }
   log(`Pronto: ${resumo.destinos} destinos, ${resumo.dias} dias com preço, ${resumo.ofertas} passagens muito abaixo do normal, em ${Math.round((Date.now() - inicio) / 60000)} min.` + (falharam.length ? ` Falharam: ${falharam.join(", ")}` : ""));
   if (!LOCAL) {
@@ -430,7 +490,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     try { await baixarMemoria(); }
     catch (e) { log("ERRO: não consegui ler a memória no Supabase:", e.message); if (NA_NUVEM) console.log(`::error::Memória do Supabase: ${e.message}`); process.exit(1); }
   }
-  const anterior = Object.fromEntries((lerJson(ULTIMA, {}).destinos || []).map((d) => [d.iata, d]));
+  const ultima = lerJson(ULTIMA, {}), anterior = Object.fromEntries((ultima.destinos || []).map((d) => [d.iata, { ...d, quando: ultima.quando }]));
 
   if (JUNTAR) {
     /* sem Chrome: só junta. Destino de parte que não chegou fica com os preços da última coleta (sem o selo de conferido). */
@@ -441,7 +501,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       for (const d of comVolta(lerLista())) {
         const v = vindos[d.chave];
         if (v) destinos.push({ ...d, ...v, conferidos: new Set(v.conferidos || []) });
-        else if (anterior[d.chave]) { destinos.push({ ...d, dias: anterior[d.chave].dias }); if (!falharam.includes(d.chave)) falharam.push(d.chave); }
+        else {
+          const velho = completar([], anterior[d.chave]);
+          if (velho.dias.length) destinos.push({ ...d, ...velho });
+          if (!falharam.includes(d.chave)) falharam.push(d.chave);
+        }
       }
       log(`Partes recebidas: ${partes.map((p) => p.parte).join(", ") || "nenhuma"}.`);
       await finalizar(destinos, falharam, partes.reduce((s, p) => s + p.lidos, 0), inicio);
@@ -456,10 +520,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       lista = comVolta(lista);
       const { destinos, falharam, lidos, lidosVolta } = await coletar(lista, anterior);
       if (PARTE) {
-        if (!lidos) throw new Error("nenhum destino lido nesta parte");
         const arq = join(AQUI, `parte-${PARTE[0]}.json`);
         writeFileSync(arq, JSON.stringify({ parte: PARTE[0], lidos, falharam,
-          destinos: destinos.map(({ iata, chave, volta, cidade, uf, regiao, busca, dias, conferidos, detalhe, voos }) => ({ iata, chave, volta: !!volta, cidade, uf, regiao, busca, dias, conferidos: [...(conferidos || [])], detalhe: detalhe || null, voos: voos || {} })) }));
+          destinos: destinos.map(({ iata, chave, volta, cidade, uf, regiao, busca, dias, lido, frescos, completa, conferidos, detalhe, voos }) => ({ iata, chave, volta: !!volta, cidade, uf, regiao, busca, dias, lido, frescos, completa, conferidos: [...(conferidos || [])], detalhe: detalhe || null, voos: voos || {} })) }));
         log(`Parte ${PARTE.join("/")}: ${lidos} destinos e ${lidosVolta} voltas lidos, em ${Math.round((Date.now() - inicio) / 60000)} min.`);
       } else await finalizar(destinos, falharam, lidos, inicio);
     } catch (e) {

@@ -3,8 +3,9 @@
 # (Goiânia → destino) e da volta (destino → Goiânia) e confere o menor preço de cada um na página do voo.
 # Depois o passo "juntar" calcula o preço normal, grava o painel no Supabase e manda o e-mail dos alertas
 # (só ida e ida e volta) logo em seguida.
-# Se uma parte falhar, os destinos dela ficam com os preços da coleta anterior; se faltar quase tudo,
-# o painel anterior é mantido e nenhum e-mail sai.
+# Se uma parte falhar, os destinos dela ficam com os preços da coleta anterior (por até 48 horas) e a execução
+# segue valendo; o motivo aparece nos avisos da execução. Se faltar quase tudo, o painel anterior é mantido,
+# nenhum alerta sai e aí sim a execução falha (e o GitHub manda o e-mail de erro).
 # Segredos (Settings → Secrets and variables → Actions): GMAIL_SENHA (senha de app do Gmail)
 # e RASANTE_ROBO_TOKEN (memória e lista de clientes no Supabase). Cadastrados em 13/11/2026.
 name: Passagens
@@ -23,7 +24,8 @@ concurrency:
 jobs:
   coleta:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
+    continue-on-error: true   # quem decide se a coleta se perdeu é o passo "juntar"
     strategy:
       fail-fast: false
       matrix:
@@ -44,6 +46,7 @@ jobs:
         with:
           chrome-version: stable
       - name: Coleta da parte ${{ matrix.parte }} de 8
+        timeout-minutes: 22
         run: xvfb-run --auto-servernum node passagens/robo/voar.mjs --parte ${{ matrix.parte }}/8
         env:
           CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
