@@ -10,6 +10,7 @@
    node passagens/robo/voar.mjs --so SSA,REC  relê só esses destinos e reaproveita o resto da última coleta
    node passagens/robo/voar.mjs --agendado    para agendar no Mac (hoje quem agenda é o GitHub, a cada 30 minutos)
    node passagens/robo/voar.mjs --parte 2/4   na nuvem: lê só 1/4 dos destinos e grava parte-2.json
+   node passagens/robo/voar.mjs --repescar dir --parte 1/2   na nuvem: relê, em outra máquina, só o que falhou nas partes
    node passagens/robo/voar.mjs --juntar dir  na nuvem: junta as partes, grava o painel e manda os alertas */
 import { readFileSync, writeFileSync, existsSync, appendFileSync, rmSync, readdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -336,7 +337,7 @@ const lerLista = () => cfg.destinos.map(([iata, cidade, uf, regiao, busca, busca
 const comVolta = (lista) => [...lista, ...(cfg.idaVolta === false ? [] : lista.map((d) => ({ ...d, busca: d.buscaVolta, volta: true, chave: d.iata + "-V" })))];
 
 /* Tempo da coleta: a nuvem corta a parte aos 22 min. Passou do prazo, fecha com o que já tem. */
-const PRAZO_LEITURA = 13 * 60000, PRAZO_CONFERENCIA = 19 * 60000;
+const PRAZO_LEITURA = 13 * 60000, PRAZO_CONFERENCIA = 19 * 60000, SEM_PRECO = 4;
 
 async function coletar(lista, anterior) {
   const comeco = Date.now(), prazo = PARTE ? comeco + PRAZO_LEITURA : Infinity, fim = PARTE ? comeco + PRAZO_CONFERENCIA : Infinity;
@@ -344,7 +345,9 @@ async function coletar(lista, anterior) {
   const alvo = lista.filter((d) => !SO || SO.includes(d.iata)), lidoDe = new Map(alvo.map((d) => [d, new Map()])), erros = {};
   const nome = (d) => (d.volta ? `Volta ${d.cidade} → ${cfg.origem.cidade} (${d.iata})` : `${d.cidade} (${d.iata})`);
   /* duas passadas: na segunda, numa aba nova, só o que ficou faltando */
+  let vazios = 0, desistiu = false;
   for (const passada of [1, 2]) {
+    if (desistiu) break;
     const faltam = alvo.filter((d) => lidoDe.get(d).size < COMPLETA);
     if (passada === 2 && faltam.length) { log(`Lendo de novo ${faltam.length} de ${alvo.length}, numa aba nova`); await aba.fechar(); aba = await novaAba(); }
     for (const d of faltam) {
@@ -352,7 +355,15 @@ async function coletar(lista, anterior) {
       const antes = anterior[d.chave], ref = antes && antes.dias.length ? mediana(antes.dias.map(([, p]) => p)) : null;
       erros[d.chave] = await lerDestino(aba, d, lidoDe.get(d), ref, passada === 1 ? 1 : 2, prazo);
       const n = lidoDe.get(d).size;
+      vazios = n ? 0 : vazios + 1;
       log(`${nome(d)}: ${n} dias${n < COMPLETA ? ` · incompleto (${(erros[d.chave] || "o calendário parou de carregar").slice(0, 160)})` : ""}`);
+      /* às vezes o Google abre o calendário sem preço nenhum para uma máquina inteira: insistir nela não resolve,
+         a repescagem lê de novo em outra */
+      if (PARTE && vazios >= SEM_PRECO) {
+        desistiu = true; log(`${vazios} leituras seguidas sem preço nenhum: esta máquina para por aqui`);
+        for (const x of alvo) if (lidoDe.get(x).size < COMPLETA) erros[x.chave] ||= "máquina sem preços";
+        break;
+      }
       await espera(1500 + Math.random() * 2000);
     }
   }
@@ -476,6 +487,17 @@ async function finalizar(todos, falharam, lidos, inicio) {
 const PARTE = arg("--parte") ? process.argv[process.argv.indexOf("--parte") + 1].split("/").map(Number) : null;
 const JUNTAR = arg("--juntar") ? process.argv[process.argv.indexOf("--juntar") + 1] : null;
 
+const REPESCAR = arg("--repescar") ? process.argv[process.argv.indexOf("--repescar") + 1] : null;
+
+/* lê os arquivos das partes; a mesma rota pode vir de duas (a que falhou e a repescagem): fica a que leu mais meses agora */
+export function lerPartes(pasta) {
+  const partes = (existsSync(pasta) ? readdirSync(pasta, { recursive: true }) : []).filter((f) => /parte-\d+\.json$/.test(String(f)))
+    .map((f) => lerJson(join(pasta, String(f)), null)).filter(Boolean).sort((a, b) => a.parte - b.parte);
+  const vindos = {}, meses = (d) => (d && d.frescos ? d.frescos.length : -1);
+  for (const d of partes.flatMap((p) => p.destinos)) if (meses(d) > meses(vindos[d.chave])) vindos[d.chave] = d;
+  return { partes, vindos, faltam: comVolta(lerLista()).map((d) => d.chave).filter((c) => meses(vindos[c]) < 1) };
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   /* um robô de cada vez: dois rodando juntos um apaga a coleta do outro */
   const TRAVA = join(AQUI, "rodando.pid");
@@ -495,33 +517,33 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (JUNTAR) {
     /* sem Chrome: só junta. Destino de parte que não chegou fica com os preços da última coleta (sem o selo de conferido). */
     try {
-      const partes = readdirSync(JUNTAR, { recursive: true }).filter((f) => /parte-\d+\.json$/.test(String(f))).map((f) => lerJson(join(JUNTAR, String(f)), null)).filter(Boolean);
-      const vindos = Object.fromEntries(partes.flatMap((p) => p.destinos).map((d) => [d.chave || d.iata, d]));
-      const destinos = [], falharam = partes.flatMap((p) => p.falharam);
+      const { partes, vindos, faltam: falharam } = lerPartes(JUNTAR), destinos = [];
       for (const d of comVolta(lerLista())) {
         const v = vindos[d.chave];
         if (v) destinos.push({ ...d, ...v, conferidos: new Set(v.conferidos || []) });
         else {
           const velho = completar([], anterior[d.chave]);
           if (velho.dias.length) destinos.push({ ...d, ...velho });
-          if (!falharam.includes(d.chave)) falharam.push(d.chave);
         }
       }
       log(`Partes recebidas: ${partes.map((p) => p.parte).join(", ") || "nenhuma"}.`);
       await finalizar(destinos, falharam, partes.reduce((s, p) => s + p.lidos, 0), inicio);
     } catch (e) { log("ERRO:", e.message); process.exitCode = 1; }
-  } else {
+  } else if (REPESCAR && !lerPartes(REPESCAR).faltam.length) log("Repescagem: nada faltou.");
+  else {
     const abriu = await abrirChrome();
     try {
       let lista = lerLista();
       if (TESTE) lista = lista.slice(0, 3);
+      const faltam = REPESCAR ? lerPartes(REPESCAR).faltam : null;
+      if (faltam) { lista = lista.filter((d) => faltam.includes(d.chave) || faltam.includes(d.chave + "-V")); log(`Repescagem: ${faltam.length} rota(s) para reler (${faltam.join(", ")})`); }
       if (PARTE) { const [n, total] = PARTE; lista = lista.filter((_, i) => i % total === n - 1); }
       /* cada parte lê a ida e a volta dos mesmos destinos, para conferir a ida e volta junto */
-      lista = comVolta(lista);
+      lista = comVolta(lista).filter((d) => !faltam || faltam.includes(d.chave));
       const { destinos, falharam, lidos, lidosVolta } = await coletar(lista, anterior);
       if (PARTE) {
-        const arq = join(AQUI, `parte-${PARTE[0]}.json`);
-        writeFileSync(arq, JSON.stringify({ parte: PARTE[0], lidos, falharam,
+        const numero = PARTE[0] + (REPESCAR ? 100 : 0), arq = join(AQUI, `parte-${numero}.json`);
+        writeFileSync(arq, JSON.stringify({ parte: numero, lidos, falharam,
           destinos: destinos.map(({ iata, chave, volta, cidade, uf, regiao, busca, dias, lido, frescos, completa, conferidos, detalhe, voos }) => ({ iata, chave, volta: !!volta, cidade, uf, regiao, busca, dias, lido, frescos, completa, conferidos: [...(conferidos || [])], detalhe: detalhe || null, voos: voos || {} })) }));
         log(`Parte ${PARTE.join("/")}: ${lidos} destinos e ${lidosVolta} voltas lidos, em ${Math.round((Date.now() - inicio) / 60000)} min.`);
       } else await finalizar(destinos, falharam, lidos, inicio);

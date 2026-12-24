@@ -1,6 +1,7 @@
 # Rasante. · a coleta das passagens roda aqui, na nuvem do GitHub, a cada 30 minutos (aos 7 e aos 37).
 # São 8 máquinas ao mesmo tempo, cada uma com 1/8 dos destinos: lê o calendário de preços da ida
 # (Goiânia → destino) e da volta (destino → Goiânia) e confere o menor preço de cada um na página do voo.
+# O que falhar é relido em outras 2 máquinas (repescagem).
 # Depois o passo "juntar" calcula o preço normal, grava o painel no Supabase e manda o e-mail dos alertas
 # (só ida e ida e volta) logo em seguida.
 # Se uma parte falhar, os destinos dela ficam com os preços da coleta anterior (por até 48 horas) e a execução
@@ -62,8 +63,49 @@ jobs:
           echo "## Parte ${{ matrix.parte }} de 8" >> "$GITHUB_STEP_SUMMARY"
           sed 's/^\[[^]]*\] /- /' passagens/robo/robo.log >> "$GITHUB_STEP_SUMMARY" || true
 
-  juntar:
+  # O Google às vezes não mostra preço nenhum para uma máquina. Aqui, outras 2 releem só o que faltou.
+  repescagem:
     needs: coleta
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        parte: [1, 2]
+    env:
+      TZ: America/Sao_Paulo
+      RASANTE_ROBO_TOKEN: ${{ secrets.RASANTE_ROBO_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Nodemailer (o robô carrega o módulo de e-mail, mesmo sem mandar)
+        run: npm install --no-save --no-package-lock --no-audit --no-fund nodemailer@6.9.16
+      - uses: actions/download-artifact@v4
+        with:
+          path: partes
+      - name: Chrome do robô
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+      - name: Relê o que faltou (${{ matrix.parte }} de 2)
+        timeout-minutes: 22
+        run: xvfb-run --auto-servernum node passagens/robo/voar.mjs --repescar partes --parte ${{ matrix.parte }}/2
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repescagem-${{ matrix.parte }}
+          path: passagens/robo/parte-10${{ matrix.parte }}.json
+          retention-days: 1
+          if-no-files-found: ignore
+
+  juntar:
+    needs: [coleta, repescagem]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10

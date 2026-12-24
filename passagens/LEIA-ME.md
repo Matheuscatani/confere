@@ -18,7 +18,7 @@ A memória do robô (preço normal de cada rota e avisos já mandados) fica em `
 
 Para ver as coletas ou rodar uma agora: aba **Actions** do repositório → **Passagens** (botão *Run workflow*). O agendamento está em `.github/workflows/passagens.yml`.
 
-Se o Google não carregar algum destino, ele é lido de novo numa aba nova; se mesmo assim não vier, o painel usa os preços da última coleta por até 48 horas (`validadeHoras`). O motivo aparece nos avisos da execução. O GitHub só manda e-mail de erro quando a coleta inteira se perde (menos de 15 destinos lidos).
+Se o Google não carregar algum destino, ele é lido de novo numa aba nova e, se ainda faltar, em outra máquina (a repescagem); se mesmo assim não vier, o painel usa os preços da última coleta por até 48 horas (`validadeHoras`). O motivo aparece nos avisos da execução. O GitHub só manda e-mail de erro quando a coleta inteira se perde (menos de 15 destinos lidos).
 
 Cada passagem é avisada uma vez; só volta a avisar se o preço cair mais 5%.
 
